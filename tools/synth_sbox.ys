@@ -1,0 +1,5 @@
+read_verilog -sv src/aes_sbox.v
+synth -flatten -top aes_sbox
+abc -liberty build/sg13cmos5l_typ.lib
+opt_clean -purge
+tee -o build/stat_sbox.txt stat -liberty build/sg13cmos5l_typ.lib

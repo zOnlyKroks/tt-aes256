@@ -1,0 +1,7 @@
+read_verilog -sv src/aes_core.v src/aes_sbox.v src/project.v
+hierarchy -top tt_um_aes256
+synth -flatten -top tt_um_aes256
+dfflibmap -liberty build/sg13cmos5l_typ.lib
+abc -liberty build/sg13cmos5l_typ.lib
+opt_clean -purge
+tee -o build/stat.txt stat -liberty build/sg13cmos5l_typ.lib
