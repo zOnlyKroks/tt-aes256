@@ -1,8 +1,8 @@
 # Tiny Tapeout project information
 project:
   title:        "AES-256 encrypt/decrypt"      # Project title
-  author:       ""      # Your name
-  discord:      ""      # Your discord username, for communication and automatically assigning you a Tapeout role (optional)
+  author:       "Finn Rades"      # Your name
+  discord:      "zOnlyKroks"      # Your discord username, for communication and automatically assigning you a Tapeout role (optional)
   description:  "Byte-serial AES-256 core, loads key and data, encrypts or decrypts one block"      # One line description of what your project does
   language:     "Verilog" # other examples include SystemVerilog, Amaranth, VHDL, etc
   clock_hz:     10000000       # Clock frequency in Hz (or 0 if not applicable)
