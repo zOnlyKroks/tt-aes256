@@ -10,6 +10,7 @@
 //   uio[4] in    rd_next   rising edge: advance to the next output byte
 //   uio[5] out   busy
 //   uio[6] out   done
+//   uio[7] in    auto_start  high: auto-run buffered blocks, one block queued
 
 module tt_um_aes256 (
     input  wire [7:0] ui_in,
@@ -32,6 +33,7 @@ module tt_um_aes256 (
         .data_wr (uio_in[1]),
         .start   (uio_in[2]),
         .decrypt (uio_in[3]),
+        .auto_start (uio_in[7]),
         .rd_next (uio_in[4]),
         .dout    (uo_out),
         .busy    (busy),
@@ -41,6 +43,6 @@ module tt_um_aes256 (
     assign uio_out = {1'b0, done, busy, 5'b0};
     assign uio_oe  = 8'b0110_0000;
 
-    wire _unused = &{ena, uio_in[7:5], 1'b0};
+    wire _unused = &{ena, uio_in[6:5], 1'b0};
 
 endmodule

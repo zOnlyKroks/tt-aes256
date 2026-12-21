@@ -52,7 +52,7 @@ pinout:
   uio[4]: "rd_next"
   uio[5]: "busy"
   uio[6]: "done"
-  uio[7]: ""
+  uio[7]: "auto_start"
 
 # Do not change!
 yaml_version: 6

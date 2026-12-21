@@ -1,11 +1,11 @@
 // AES-256 encrypt/decrypt core, byte-serial for Tiny Tapeout.
 //
 // Storage is a set of small rotating byte rings:
-//   * four 4-byte rings for the AES state rows (so the four ring heads are
-//     one column at a time)
+//   * two 128-bit state banks (four 4-byte row rings each) for double buffering
 //   * four 4-byte rings for each 128-bit half of the key schedule
-// Rows can be rotated independently, so ShiftRows is just extra rotations.
-// One S-box is shared by every operation.
+// The inactive state bank can receive the next block while the active bank is
+// processing or has an unread result waiting.  Rows can be rotated
+// independently, so ShiftRows is just extra rotations.  One S-box is shared.
 //
 // Byte order is column-major: ring byte 0 is column 0, byte 3 is column 3.
 
@@ -17,6 +17,7 @@ module aes_core (
     input  wire       data_wr,   // next data byte (16 bytes, wraps)
     input  wire       start,
     input  wire       decrypt,   // sampled with start
+    input  wire       auto_start,// start automatically after a block arrives
     input  wire       rd_next,   // advance the output byte
     output wire [7:0] dout,
     output wire       busy,
@@ -25,8 +26,9 @@ module aes_core (
 
     localparam IDLE = 2'd0, KEYUP = 2'd1, SUB = 2'd2, MC = 2'd3;
 
-    // rotating storage
-    reg [31:0] st0, st1, st2, st3;
+    // rotating storage: active/output bank A and input/queued bank B
+    reg [31:0] st0a, st1a, st2a, st3a;
+    reg [31:0] st0b, st1b, st2b, st3b;
     reg [31:0] ka0, ka1, ka2, ka3;
     reg [31:0] kb0, kb1, kb2, kb3;
     reg [7:0]  prev;
@@ -37,6 +39,8 @@ module aes_core (
     reg [1:0] main, row;
     reg [3:0] cnt;
     reg [3:0] edge_q;
+    reg       act;       // 0: bank A active, 1: bank B active
+    reg       buf_full;  // inactive bank holds a complete loaded block
     reg       dec, walk, ini, kinv, done_r;
 
     // rising edge detect on the host strobes
@@ -49,6 +53,11 @@ module aes_core (
     wire in_keyup = (main == KEYUP);
     wire in_sub   = (main == SUB);
     wire in_mc    = (main == MC);
+
+    // done_r doubles as "an unread result is sitting in the active bank"
+    wire auto_go  = auto_start & buf_full & ~done_r;
+    wire start_go = swe | auto_go;
+    wire rwe_ok   = rwe & idle & done_r;
 
     // ---------------------------------------------------------------
     // key update bookkeeping
@@ -103,10 +112,12 @@ module aes_core (
     wire [7:0] key_src  = kt_a ? kb_tsrc : ka_tsel;
 
     // ---------------------------------------------------------------
-    // state ring heads and selects
+    // active state bank heads and selects
     // ---------------------------------------------------------------
-    wire [7:0] st_h0 = st0[31:24], st_h1 = st1[31:24];
-    wire [7:0] st_h2 = st2[31:24], st_h3 = st3[31:24];
+    wire [7:0] st_h0 = act ? st0b[31:24] : st0a[31:24];
+    wire [7:0] st_h1 = act ? st1b[31:24] : st1a[31:24];
+    wire [7:0] st_h2 = act ? st2b[31:24] : st2a[31:24];
+    wire [7:0] st_h3 = act ? st3b[31:24] : st3a[31:24];
 
     reg [7:0] st_hsel;
     always @* begin
@@ -206,30 +217,48 @@ module aes_core (
     wire [7:0] mc_y2 = col_y[23:16], mc_y3 = col_y[31:24];
 
     // ---------------------------------------------------------------
-    // state ring update
+    // state bank update
     // ---------------------------------------------------------------
-    wire [3:0] load_row_dec = 4'b0001 << dcnt[1:0];
-    wire [3:0] st_ld  = {4{idle & dwe}} & load_row_dec;
-    wire [3:0] st_rw  = {4{idle & rwe & (optr[1:0] == 2'd3)}};
+    wire [3:0] load_row_bits = 4'b0001 << dcnt[1:0];
+    wire load_en = dwe & ~buf_full;
+    wire [3:0] ld_a = {4{load_en &  act}} & load_row_bits;
+    wire [3:0] ld_b = {4{load_en & ~act}} & load_row_bits;
+
+    wire [3:0] st_rw  = {4{rwe_ok & (optr[1:0] == 2'd3)}};
     wire [3:0] st_sub = {4{in_sub}} & (4'b0001 << row);
     wire [3:0] st_subw = {4{in_sub & ~cnt[2]}} & (4'b0001 << row);
-    wire [3:0] st_en  = st_ld | st_rw | st_sub | {4{in_mc}};
+    wire [3:0] st_en  = st_rw | st_sub | {4{in_mc}};
 
-    wire [7:0] st_common = idle ? din : sb_y;
+    wire [7:0] st_in0 = in_mc ? mc_y0 : (st_subw[0] ? sb_y : st_h0);
+    wire [7:0] st_in1 = in_mc ? mc_y1 : (st_subw[1] ? sb_y : st_h1);
+    wire [7:0] st_in2 = in_mc ? mc_y2 : (st_subw[2] ? sb_y : st_h2);
+    wire [7:0] st_in3 = in_mc ? mc_y3 : (st_subw[3] ? sb_y : st_h3);
 
-    wire [7:0] st_in0 = in_mc ? mc_y0 : ((st_ld[0] | st_subw[0]) ? st_common : st_h0);
-    wire [7:0] st_in1 = in_mc ? mc_y1 : ((st_ld[1] | st_subw[1]) ? st_common : st_h1);
-    wire [7:0] st_in2 = in_mc ? mc_y2 : ((st_ld[2] | st_subw[2]) ? st_common : st_h2);
-    wire [7:0] st_in3 = in_mc ? mc_y3 : ((st_ld[3] | st_subw[3]) ? st_common : st_h3);
+    wire [3:0] en_a = act ? ld_a : st_en;
+    wire [3:0] en_b = act ? st_en : ld_b;
+
+    wire [7:0] a_in0 = act ? din : st_in0;
+    wire [7:0] a_in1 = act ? din : st_in1;
+    wire [7:0] a_in2 = act ? din : st_in2;
+    wire [7:0] a_in3 = act ? din : st_in3;
+    wire [7:0] b_in0 = act ? st_in0 : din;
+    wire [7:0] b_in1 = act ? st_in1 : din;
+    wire [7:0] b_in2 = act ? st_in2 : din;
+    wire [7:0] b_in3 = act ? st_in3 : din;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            st0 <= 32'd0; st1 <= 32'd0; st2 <= 32'd0; st3 <= 32'd0;
+            st0a <= 32'd0; st1a <= 32'd0; st2a <= 32'd0; st3a <= 32'd0;
+            st0b <= 32'd0; st1b <= 32'd0; st2b <= 32'd0; st3b <= 32'd0;
         end else begin
-            if (st_en[0]) st0 <= {st0[23:0], st_in0};
-            if (st_en[1]) st1 <= {st1[23:0], st_in1};
-            if (st_en[2]) st2 <= {st2[23:0], st_in2};
-            if (st_en[3]) st3 <= {st3[23:0], st_in3};
+            if (en_a[0]) st0a <= {st0a[23:0], a_in0};
+            if (en_a[1]) st1a <= {st1a[23:0], a_in1};
+            if (en_a[2]) st2a <= {st2a[23:0], a_in2};
+            if (en_a[3]) st3a <= {st3a[23:0], a_in3};
+            if (en_b[0]) st0b <= {st0b[23:0], b_in0};
+            if (en_b[1]) st1b <= {st1b[23:0], b_in1};
+            if (en_b[2]) st2b <= {st2b[23:0], b_in2};
+            if (en_b[3]) st3b <= {st3b[23:0], b_in3};
         end
     end
 
@@ -254,24 +283,30 @@ module aes_core (
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            main   <= IDLE;
-            edge_q <= 4'b1111;
-            kidx   <= 4'd1;
-            kcnt   <= 5'd0;
-            dcnt   <= 4'd0;
-            optr   <= 4'd0;
-            done_r <= 1'b0;
-            dec    <= 1'b0;
-            walk   <= 1'b0;
-            ini    <= 1'b0;
-            kinv   <= 1'b0;
-            
-            
-            row    <= 2'd0;
-            cnt    <= 4'd0;
-            rnd    <= 4'd0;
+            main     <= IDLE;
+            edge_q   <= 4'b1111;
+            kidx     <= 4'd1;
+            kcnt     <= 5'd0;
+            dcnt     <= 4'd0;
+            optr     <= 4'd0;
+            done_r   <= 1'b0;
+            act      <= 1'b0;
+            buf_full <= 1'b0;
+            dec      <= 1'b0;
+            walk     <= 1'b0;
+            ini      <= 1'b0;
+            kinv     <= 1'b0;
+            row      <= 2'd0;
+            cnt      <= 4'd0;
+            rnd      <= 4'd0;
         end else begin
             edge_q <= {rd_next, start, data_wr, key_wr};
+
+            // inactive bank accepts a byte whenever it is not already full
+            if (dwe && !buf_full) begin
+                dcnt <= dcnt + 4'd1;
+                if (dcnt == 4'd15) buf_full <= 1'b1;
+            end
 
             case (main)
             IDLE: begin
@@ -279,16 +314,18 @@ module aes_core (
                     kcnt <= kcnt + 5'd1;
                     kidx <= 4'd1;
                 end
-                if (dwe) begin
-                    dcnt   <= dcnt + 4'd1;
-                    done_r <= 1'b0;
-                    optr   <= 4'd0;
+                if (rwe_ok) begin
+                    optr <= optr + 4'd1;
+                    if (optr == 4'd15) done_r <= 1'b0;
                 end
-                if (rwe) optr <= optr + 4'd1;
-                if (swe) begin
+                if (start_go) begin
                     dec    <= decrypt;
                     done_r <= 1'b0;
                     optr   <= 4'd0;
+                    if (buf_full) begin
+                        act      <= ~act;
+                        buf_full <= 1'b0;
+                    end
                     if (decrypt && kidx == 4'd1) begin
                         walk <= 1'b1; kinv <= 1'b0; main <= KEYUP;
                     end else if (!decrypt && kidx == 4'd14) begin
