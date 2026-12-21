@@ -1,12 +1,13 @@
-// AES-256 encrypt/decrypt core, sized for a single Tiny Tapeout tile.
+// AES-256 encrypt/decrypt core, byte-serial for Tiny Tapeout.
 //
-// State is 16 bytes, key is two 128-bit halves (ka = even round keys,
-// kb = odd round keys). Everything runs through one shared S-box.
-// The key schedule is stepped in place, forwards or backwards, so the
-// key stays loaded between blocks.
+// Storage is a set of small rotating byte rings:
+//   * four 4-byte rings for the AES state rows (so the four ring heads are
+//     one column at a time)
+//   * four 4-byte rings for each 128-bit half of the key schedule
+// Rows can be rotated independently, so ShiftRows is just extra rotations.
+// One S-box is shared by every operation.
 //
-// Byte i of the state / key is word i/4, lane i%4 (column-major, same
-// order as the bytes on the wire in FIPS-197).
+// Byte order is column-major: ring byte 0 is column 0, byte 3 is column 3.
 
 module aes_core (
     input  wire       clk,
@@ -24,18 +25,19 @@ module aes_core (
 
     localparam IDLE = 2'd0, KEYUP = 2'd1, SUB = 2'd2, MC = 2'd3;
 
-    reg [127:0] st, ka, kb;
-    reg [31:0]  g;
-    reg [7:0]   t;
-    reg [7:0]   rc;
-    reg [3:0]   kidx, rnd;
-    reg [4:0]   kcnt;
-    reg [3:0]   dcnt, optr;
-    reg [1:0]   main;
-    reg         dec, walk, ini, kinv, done_r;
-    reg [2:0]   step, ks;
-    reg [1:0]   row, wc;
-    reg [3:0]   edge_q;
+    // rotating storage
+    reg [31:0] st0, st1, st2, st3;
+    reg [31:0] ka0, ka1, ka2, ka3;
+    reg [31:0] kb0, kb1, kb2, kb3;
+    reg [7:0]  prev;
+
+    // control
+    reg [3:0] kidx, rnd, dcnt, optr;
+    reg [4:0] kcnt;
+    reg [1:0] main, row;
+    reg [3:0] cnt;
+    reg [3:0] edge_q;
+    reg       dec, walk, ini, kinv, done_r;
 
     // rising edge detect on the host strobes
     wire kwe = key_wr  & ~edge_q[0];
@@ -43,94 +45,135 @@ module aes_core (
     wire swe = start   & ~edge_q[2];
     wire rwe = rd_next & ~edge_q[3];
 
-    wire idle = (main == IDLE);
+    wire idle     = (main == IDLE);
+    wire in_keyup = (main == KEYUP);
+    wire in_sub   = (main == SUB);
+    wire in_mc    = (main == MC);
 
     // ---------------------------------------------------------------
     // key update bookkeeping
     // ---------------------------------------------------------------
     wire kt_a    = kinv ? ~kidx[0] : kidx[0];   // update targets ka
-    wire [7:0] rcon_use = kinv ? {1'b0, rc[7:1]} : rc;
+    wire [3:0] kidx_n = kinv ? kidx - 4'd1 : kidx + 4'd1;
+
+    wire [3:0] row_dec_k = 4'b0001 << kcnt[1:0];
+    wire [3:0] lane_dec  = 4'b0001 << cnt[3:2];
+
+    wire load_idle = idle & kwe;
+    wire [3:0] ka_wsel = ({4{load_idle & ~kcnt[4]}} & row_dec_k)
+                       | ({4{in_keyup &  kt_a}}    & lane_dec);
+    wire [3:0] kb_wsel = ({4{load_idle &  kcnt[4]}} & row_dec_k)
+                       | ({4{in_keyup & ~kt_a}}    & lane_dec);
+    wire [3:0] ka_en = ka_wsel | {4{in_mc & ~rnd[0]}};
+    wire [3:0] kb_en = kb_wsel | {4{in_mc &  rnd[0]}};
 
     // ---------------------------------------------------------------
-    // SUB phase: ShiftRows folded into the S-box pass, row by row
+    // key ring heads / tails and target/source selection
     // ---------------------------------------------------------------
-    wire [1:0] kk = dec ? (2'd0 - row) : row;   // left rotate amount of this row
+    wire [7:0] ka_h0 = ka0[31:24], ka_h1 = ka1[31:24];
+    wire [7:0] ka_h2 = ka2[31:24], ka_h3 = ka3[31:24];
+    wire [7:0] kb_h0 = kb0[31:24], kb_h1 = kb1[31:24];
+    wire [7:0] kb_h2 = kb2[31:24], kb_h3 = kb3[31:24];
+    wire [7:0] ka_t0 = ka0[7:0],   ka_t1 = ka1[7:0];
+    wire [7:0] ka_t2 = ka2[7:0],   ka_t3 = ka3[7:0];
+    wire [7:0] kb_t0 = kb0[7:0],   kb_t1 = kb1[7:0];
+    wire [7:0] kb_t2 = kb2[7:0],   kb_t3 = kb3[7:0];
 
-    reg [1:0] s_rd, s_wr;
-    reg       s_we, s_useT, s_tld, s_last;
+    wire [1:0] lane = cnt[3:2];
+    wire [1:0] src_lane = kt_a ? lane + 2'd1 : lane;
+
+    reg [7:0] ka_hsel, kb_hsel, ka_tsel, kb_tsel, kb_tsrc;
     always @* begin
-        s_rd = 0; s_wr = 0; s_we = 0; s_useT = 0; s_tld = 0; s_last = 0;
-        case (kk)
-        2'd0: begin
-            s_rd = step[1:0]; s_wr = step[1:0]; s_we = 1; s_last = (step == 3);
-        end
-        2'd1: begin
-            s_last = (step == 4);
-            case (step)
-            3'd0: begin s_rd = 0; s_tld = 1; end
-            3'd1: begin s_rd = 1; s_wr = 0; s_we = 1; end
-            3'd2: begin s_rd = 2; s_wr = 1; s_we = 1; end
-            3'd3: begin s_rd = 3; s_wr = 2; s_we = 1; end
-            default: begin s_wr = 3; s_we = 1; s_useT = 1; end
-            endcase
-        end
-        2'd3: begin
-            s_last = (step == 4);
-            case (step)
-            3'd0: begin s_rd = 3; s_tld = 1; end
-            3'd1: begin s_rd = 2; s_wr = 3; s_we = 1; end
-            3'd2: begin s_rd = 1; s_wr = 2; s_we = 1; end
-            3'd3: begin s_rd = 0; s_wr = 1; s_we = 1; end
-            default: begin s_wr = 0; s_we = 1; s_useT = 1; end
-            endcase
-        end
-        default: begin
-            s_last = (step == 5);
-            case (step)
-            3'd0: begin s_rd = 0; s_tld = 1; end
-            3'd1: begin s_rd = 2; s_wr = 0; s_we = 1; end
-            3'd2: begin s_wr = 2; s_we = 1; s_useT = 1; end
-            3'd3: begin s_rd = 1; s_tld = 1; end
-            3'd4: begin s_rd = 3; s_wr = 1; s_we = 1; end
-            default: begin s_wr = 3; s_we = 1; s_useT = 1; end
-            endcase
-        end
+        case (lane)
+        2'd0: begin ka_hsel = ka_h0; kb_hsel = kb_h0; ka_tsel = ka_t0; kb_tsel = kb_t0; end
+        2'd1: begin ka_hsel = ka_h1; kb_hsel = kb_h1; ka_tsel = ka_t1; kb_tsel = kb_t1; end
+        2'd2: begin ka_hsel = ka_h2; kb_hsel = kb_h2; ka_tsel = ka_t2; kb_tsel = kb_t2; end
+        default: begin ka_hsel = ka_h3; kb_hsel = kb_h3; ka_tsel = ka_t3; kb_tsel = kb_t3; end
+        endcase
+        case (src_lane)
+        2'd0: kb_tsrc = kb_t0;
+        2'd1: kb_tsrc = kb_t1;
+        2'd2: kb_tsrc = kb_t2;
+        default: kb_tsrc = kb_t3;
+        endcase
+    end
+
+    wire [7:0] tgt_head = kt_a ? ka_hsel : kb_hsel;
+    wire [7:0] tgt_tail = kt_a ? ka_tsel : kb_tsel;
+    wire [7:0] key_src  = kt_a ? kb_tsrc : ka_tsel;
+
+    // ---------------------------------------------------------------
+    // state ring heads and selects
+    // ---------------------------------------------------------------
+    wire [7:0] st_h0 = st0[31:24], st_h1 = st1[31:24];
+    wire [7:0] st_h2 = st2[31:24], st_h3 = st3[31:24];
+
+    reg [7:0] st_hsel;
+    always @* begin
+        case (row)
+        2'd0: st_hsel = st_h0;
+        2'd1: st_hsel = st_h1;
+        2'd2: st_hsel = st_h2;
+        default: st_hsel = st_h3;
         endcase
     end
 
     // ---------------------------------------------------------------
-    // read muxes
+    // S-box (shared by state SubBytes and key schedule SubWord)
     // ---------------------------------------------------------------
-    wire in_keyup = (main == KEYUP);
-    wire in_sub   = (main == SUB);
-    wire in_mc    = (main == MC);
-    wire ksub     = in_keyup & ~ks[2];
-    wire kchain   = in_keyup &  ks[2];
-
-    // state word
-    wire [1:0] sw_idx = in_sub ? s_rd : in_mc ? wc : optr[3:2];
-    wire [31:0] stw = st[32*sw_idx +: 32];
-
-    // key word
-    wire        kw_a   = in_mc ? ~rnd[0] : ksub ? ~kt_a : kt_a;
-    wire [1:0]  kw_idx = in_mc ? wc : ksub ? 2'd3 : ks[1:0];
-    wire [31:0] kw     = kw_a ? ka[32*kw_idx +: 32] : kb[32*kw_idx +: 32];
-
-    // byte feeding the S-box (and the output port when idle)
-    wire [1:0]  rot_l  = kt_a ? ks[1:0] + 2'd1 : ks[1:0];
-    wire [1:0]  lane   = in_sub ? row : in_keyup ? rot_l : optr[1:0];
-    wire [31:0] rword  = in_keyup ? kw : stw;
-    wire [7:0]  rbyte  = rword[8*lane +: 8];
-    assign dout = rbyte;
-
-    wire [7:0] sb;
-    aes_sbox sbox (.a(rbyte), .inv(in_sub & dec), .y(sb));
+    wire [7:0] sbox_a   = in_sub ? st_hsel : key_src;
+    wire       sbox_inv = in_sub & dec;
+    wire [7:0] sb_y;
+    aes_sbox sbox (.a(sbox_a), .inv(sbox_inv), .y(sb_y));
 
     // ---------------------------------------------------------------
-    // key chain
+    // round constant for the key schedule
     // ---------------------------------------------------------------
-    wire [7:0]  sb_rc   = sb ^ ((ks[1:0] == 2'd0 && kt_a) ? rcon_use : 8'h00);
-    wire [31:0] newword = kw ^ g;
+    wire [2:0] rcon_idx = kidx[3:1] - {2'b00, kinv};
+    reg  [7:0] rcon_byte;
+    always @* begin
+        case (rcon_idx)
+        3'd0: rcon_byte = 8'h01;
+        3'd1: rcon_byte = 8'h02;
+        3'd2: rcon_byte = 8'h04;
+        3'd3: rcon_byte = 8'h08;
+        3'd4: rcon_byte = 8'h10;
+        3'd5: rcon_byte = 8'h20;
+        3'd6: rcon_byte = 8'h40;
+        default: rcon_byte = 8'h00;
+        endcase
+    end
+
+    // ---------------------------------------------------------------
+    // key ring update data
+    // ---------------------------------------------------------------
+    wire [7:0] chain_byte = (cnt[1:0] == 2'd0) ? sb_y : (kinv ? prev : tgt_tail);
+    wire [7:0] rcon_x = (kt_a && cnt[1:0] == 2'd0 && lane == 2'd0) ? rcon_byte : 8'h00;
+    wire [7:0] knew = tgt_head ^ chain_byte ^ rcon_x;
+
+    wire [7:0] kwrite = in_keyup ? knew : din;
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            ka0 <= 32'd0; ka1 <= 32'd0; ka2 <= 32'd0; ka3 <= 32'd0;
+            kb0 <= 32'd0; kb1 <= 32'd0; kb2 <= 32'd0; kb3 <= 32'd0;
+        end else begin
+            if (ka_en[0]) ka0 <= {ka0[23:0], ka_wsel[0] ? kwrite : ka_h0};
+            if (ka_en[1]) ka1 <= {ka1[23:0], ka_wsel[1] ? kwrite : ka_h1};
+            if (ka_en[2]) ka2 <= {ka2[23:0], ka_wsel[2] ? kwrite : ka_h2};
+            if (ka_en[3]) ka3 <= {ka3[23:0], ka_wsel[3] ? kwrite : ka_h3};
+            if (kb_en[0]) kb0 <= {kb0[23:0], kb_wsel[0] ? kwrite : kb_h0};
+            if (kb_en[1]) kb1 <= {kb1[23:0], kb_wsel[1] ? kwrite : kb_h1};
+            if (kb_en[2]) kb2 <= {kb2[23:0], kb_wsel[2] ? kwrite : kb_h2};
+            if (kb_en[3]) kb3 <= {kb3[23:0], kb_wsel[3] ? kwrite : kb_h3};
+        end
+    end
+
+    // previous target head byte (used by the inverse key walk)
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) prev <= 8'd0;
+        else        prev <= tgt_head;
+    end
 
     // ---------------------------------------------------------------
     // MixColumns / InvMixColumns / AddRoundKey on one column
@@ -138,6 +181,10 @@ module aes_core (
     function [7:0] xt(input [7:0] a);
         xt = {a[6:0], 1'b0} ^ (a[7] ? 8'h1b : 8'h00);
     endfunction
+
+    wire [31:0] stw = {st_h3, st_h2, st_h1, st_h0};
+    wire [31:0] kw  = rnd[0] ? {kb_h3, kb_h2, kb_h1, kb_h0}
+                             : {ka_h3, ka_h2, ka_h1, ka_h0};
 
     wire final_rnd = dec ? (rnd == 4'd0) : (rnd == 4'd14);
     wire mc_en     = ~ini & ~final_rnd;
@@ -148,66 +195,68 @@ module aes_core (
     wire [7:0] pv = xt(xt(a1 ^ a3));
     wire [31:0] pre = (dec & mc_en) ? {a3 ^ pv, a2 ^ pu, a1 ^ pv, a0 ^ pu} : x1;
 
-    wire [7:0] c0 = pre[7:0],   c1 = pre[15:8], c2 = pre[23:16], c3 = pre[31:24];
+    wire [7:0] c0 = pre[7:0], c1 = pre[15:8], c2 = pre[23:16], c3 = pre[31:24];
     wire [7:0] ct = c0 ^ c1 ^ c2 ^ c3;
     wire [31:0] mix = {c3 ^ ct ^ xt(c3 ^ c0), c2 ^ ct ^ xt(c2 ^ c3),
                        c1 ^ ct ^ xt(c1 ^ c2), c0 ^ ct ^ xt(c0 ^ c1)};
     wire [31:0] mcm = mc_en ? mix : pre;
-    wire [31:0] y   = dec ? mcm : (mcm ^ kw);
+    wire [31:0] col_y = dec ? mcm : (mcm ^ kw);
+
+    wire [7:0] mc_y0 = col_y[7:0],  mc_y1 = col_y[15:8];
+    wire [7:0] mc_y2 = col_y[23:16], mc_y3 = col_y[31:24];
 
     // ---------------------------------------------------------------
-    // register writes
+    // state ring update
     // ---------------------------------------------------------------
-    wire [7:0] wb = idle ? din : (s_useT ? t : sb);
+    wire [3:0] load_row_dec = 4'b0001 << dcnt[1:0];
+    wire [3:0] st_ld  = {4{idle & dwe}} & load_row_dec;
+    wire [3:0] st_rw  = {4{idle & rwe & (optr[1:0] == 2'd3)}};
+    wire [3:0] st_sub = {4{in_sub}} & (4'b0001 << row);
+    wire [3:0] st_subw = {4{in_sub & ~cnt[2]}} & (4'b0001 << row);
+    wire [3:0] st_en  = st_ld | st_rw | st_sub | {4{in_mc}};
 
-    genvar i;
-    generate
-        for (i = 0; i < 16; i = i + 1) begin : g_bytes
-            localparam W = i / 4, L = i % 4;
+    wire [7:0] st_common = idle ? din : sb_y;
 
-            wire st_we = (in_mc  && wc == W)
-                       | (in_sub && s_we && s_wr == W && row == L)
-                       | (idle && dwe && dcnt == i);
-            wire [7:0] st_d = in_mc ? y[8*L +: 8] : wb;
-            always @(posedge clk) if (st_we) st[8*i +: 8] <= st_d;
+    wire [7:0] st_in0 = in_mc ? mc_y0 : ((st_ld[0] | st_subw[0]) ? st_common : st_h0);
+    wire [7:0] st_in1 = in_mc ? mc_y1 : ((st_ld[1] | st_subw[1]) ? st_common : st_h1);
+    wire [7:0] st_in2 = in_mc ? mc_y2 : ((st_ld[2] | st_subw[2]) ? st_common : st_h2);
+    wire [7:0] st_in3 = in_mc ? mc_y3 : ((st_ld[3] | st_subw[3]) ? st_common : st_h3);
 
-            wire ka_we = (kchain && kt_a  && ks[1:0] == W)
-                       | (idle && kwe && kcnt == i);
-            wire kb_we = (kchain && !kt_a && ks[1:0] == W)
-                       | (idle && kwe && kcnt == 16 + i);
-            wire [7:0] k_d = in_keyup ? newword[8*L +: 8] : din;
-            always @(posedge clk) begin
-                if (ka_we) ka[8*i +: 8] <= k_d;
-                if (kb_we) kb[8*i +: 8] <= k_d;
-            end
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            st0 <= 32'd0; st1 <= 32'd0; st2 <= 32'd0; st3 <= 32'd0;
+        end else begin
+            if (st_en[0]) st0 <= {st0[23:0], st_in0};
+            if (st_en[1]) st1 <= {st1[23:0], st_in1};
+            if (st_en[2]) st2 <= {st2[23:0], st_in2};
+            if (st_en[3]) st3 <= {st3[23:0], st_in3};
         end
-    endgenerate
-
-    always @(posedge clk) begin
-        if (in_sub && s_tld) t <= sb;
-        if (in_keyup) g <= ks[2] ? (kinv ? kw : newword) : {sb_rc, g[31:8]};
     end
+
+    assign dout = (optr[1:0] == 2'd0) ? st_h0 :
+                  (optr[1:0] == 2'd1) ? st_h1 :
+                  (optr[1:0] == 2'd2) ? st_h2 : st_h3;
 
     // ---------------------------------------------------------------
     // control
     // ---------------------------------------------------------------
-    wire [3:0] kidx_n = kinv ? kidx - 4'd1 : kidx + 4'd1;
+    wire [1:0] nrot = dec ? (2'd0 - row) : row;
+    wire [2:0] sub_last_step = 3'd3 + {1'b0, nrot};
 
     task begin_rounds(input d);
         begin
             ini  <= 1'b1;
             rnd  <= d ? 4'd14 : 4'd0;
             main <= MC;
-            wc   <= 2'd0;
+            cnt  <= 4'd0;
         end
     endtask
 
-    always @(posedge clk) begin
+    always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             main   <= IDLE;
             edge_q <= 4'b1111;
             kidx   <= 4'd1;
-            rc     <= 8'h01;
             kcnt   <= 5'd0;
             dcnt   <= 4'd0;
             optr   <= 4'd0;
@@ -216,10 +265,10 @@ module aes_core (
             walk   <= 1'b0;
             ini    <= 1'b0;
             kinv   <= 1'b0;
-            step   <= 3'd0;
-            ks     <= 3'd0;
+            
+            
             row    <= 2'd0;
-            wc     <= 2'd0;
+            cnt    <= 4'd0;
             rnd    <= 4'd0;
         end else begin
             edge_q <= {rd_next, start, data_wr, key_wr};
@@ -229,7 +278,6 @@ module aes_core (
                 if (kwe) begin
                     kcnt <= kcnt + 5'd1;
                     kidx <= 4'd1;
-                    rc   <= 8'h01;
                 end
                 if (dwe) begin
                     dcnt   <= dcnt + 4'd1;
@@ -241,7 +289,6 @@ module aes_core (
                     dec    <= decrypt;
                     done_r <= 1'b0;
                     optr   <= 4'd0;
-                    ks     <= 3'd0;
                     if (decrypt && kidx == 4'd1) begin
                         walk <= 1'b1; kinv <= 1'b0; main <= KEYUP;
                     end else if (!decrypt && kidx == 4'd14) begin
@@ -254,11 +301,9 @@ module aes_core (
             end
 
             KEYUP: begin
-                ks <= ks + 3'd1;
-                if (ks == 3'd7) begin
-                    ks   <= 3'd0;
+                if (cnt == 4'd15) begin
+                    cnt  <= 4'd0;
                     kidx <= kidx_n;
-                    if (kt_a) rc <= kinv ? {1'b0, rc[7:1]} : {rc[6:0], 1'b0};
                     if (walk) begin
                         if (kinv ? (kidx_n == 4'd1) : (kidx_n == 4'd14)) begin
                             walk <= 1'b0;
@@ -267,41 +312,44 @@ module aes_core (
                     end else begin
                         main <= SUB;
                         row  <= 2'd0;
-                        step <= 3'd0;
+                        cnt  <= 4'd0;
                     end
+                end else begin
+                    cnt <= cnt + 4'd1;
                 end
             end
 
             SUB: begin
-                if (s_last) begin
-                    step <= 3'd0;
+                if (cnt[2:0] == sub_last_step) begin
+                    cnt  <= 4'd0;
                     row  <= row + 2'd1;
                     if (row == 2'd3) begin
                         main <= MC;
-                        wc   <= 2'd0;
+                        cnt  <= 4'd0;
                     end
                 end else begin
-                    step <= step + 3'd1;
+                    cnt <= cnt + 4'd1;
                 end
             end
 
             MC: begin
-                wc <= wc + 2'd1;
-                if (wc == 2'd3) begin
+                cnt <= cnt + 4'd1;
+                if (cnt[1:0] == 2'd3) begin
                     if (ini) begin
                         ini  <= 1'b0;
                         rnd  <= dec ? 4'd13 : 4'd1;
                         main <= SUB;
                         row  <= 2'd0;
-                        step <= 3'd0;
+                        cnt  <= 4'd0;
                     end else if (final_rnd) begin
                         main   <= IDLE;
                         done_r <= 1'b1;
                         optr   <= 4'd0;
+                        cnt    <= 4'd0;
                     end else begin
                         rnd  <= dec ? rnd - 4'd1 : rnd + 4'd1;
                         kinv <= dec;
-                        ks   <= 3'd0;
+                        cnt  <= 4'd0;
                         main <= KEYUP;
                     end
                 end
